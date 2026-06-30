@@ -5,6 +5,7 @@ Denoising stage for diffusion pipelines.
 
 import inspect
 import math
+import os
 import weakref
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -59,6 +60,9 @@ def sde_step_with_logprob(
     """
     Predict the sample from the previous timestep by reversing the SDE and
     compute log probabilities for the transition.
+
+    Uses DanceGRPO flux_step formulas (sde_solver=True) for exact alignment
+    with the training-side DanceSDEStrategy.
     """
     if isinstance(timestep, torch.Tensor):
         if timestep.ndim == 0:
@@ -71,19 +75,32 @@ def sde_step_with_logprob(
 
     sigmas = scheduler.sigmas.to(sample.device, sample.dtype)
     sigma = sigmas[step_indices].view(-1, 1, 1, 1, 1)
-    sigma_prev = sigmas[prev_step_indices].view(-1, 1, 1, 1, 1)
-    sigma_max = sigmas[1].item()
-    sigma_min = sigmas[-1].item()
+    sigma_next = sigmas[prev_step_indices].view(-1, 1, 1, 1, 1)
 
-    dt = sigma_prev - sigma
+    # Retrieve eta from scheduler config (DanceGRPO default: 0.3)
+    eta = getattr(scheduler.config, 'eta', None)
+    if eta is None:
+        eta = float(os.environ.get('DIFFUSIONRL_SDE_ETA', '0.3'))
 
-    std_dev_t = sigma_min + (sigma_max - sigma_min) * sigma
-    prev_sample_mean = (sample * (1 + std_dev_t**2 / (2 * sigma) * dt) + model_output *
-                        (1 + std_dev_t**2 * (1 - sigma) / (2 * sigma)) * dt)
+    # DanceGRPO flux_step formulas (sde_solver=True):
+    dsigma = sigma_next - sigma              # negative
+    delta_t = sigma - sigma_next             # positive
+    std_dev_t = eta * torch.sqrt(delta_t)    # exploration noise scale
+
+    # Euler step
+    prev_sample_mean = sample + dsigma * model_output
+
+    # SDE score correction
+    pred_original_sample = sample - sigma * model_output
+    score_estimate = -(sample - pred_original_sample * (1 - sigma)) / (sigma**2)
+    log_term = -0.5 * eta**2 * score_estimate
+    prev_sample_mean = prev_sample_mean + log_term * dsigma
 
     if prev_sample is not None and generator is not None:
         raise ValueError("Cannot pass both generator and prev_sample. Please make sure that either `generator` or"
                          " `prev_sample` stays `None`.")
+
+    sqrt_dt = torch.sqrt(delta_t)  # for compatibility with return signature
 
     if prev_sample is None:
         variance_noise = randn_tensor(
@@ -92,28 +109,26 @@ def sde_step_with_logprob(
             device=model_output.device,
             dtype=model_output.dtype,
         )
-        sqrt_dt = torch.sqrt(-1 * dt)
-        prev_sample = prev_sample_mean + std_dev_t * sqrt_dt * variance_noise
-    else:
-        sqrt_dt = torch.sqrt(-1 * dt)
+        prev_sample = prev_sample_mean + std_dev_t * variance_noise
 
     if deterministic:
-        prev_sample = sample + dt * model_output
-        sqrt_dt = torch.sqrt(-1 * dt)
+        prev_sample = sample + dsigma * model_output
+        # No SDE correction for deterministic
 
     if return_pixel_log_prob:
         raise NotImplementedError("Pixel-level log prob is not supported in this helper.")
 
-    std_dev_sqrt_dt = std_dev_t * sqrt_dt
-    log_prob = (-((prev_sample.detach() - prev_sample_mean)**2) / (2 * (std_dev_sqrt_dt**2)) -
-                torch.log(std_dev_sqrt_dt + 1e-8) -
+    # DanceGRPO log_prob: N(prev_sample | mean, std_dev_t^2)
+    # Note: std_dev_t (NOT std_dev_t * sqrt_dt) is the Gaussian std
+    log_prob = (-((prev_sample.detach() - prev_sample_mean)**2) / (2 * (std_dev_t**2)) -
+                torch.log(std_dev_t + 1e-8) -
                 torch.log(torch.sqrt(2 * torch.as_tensor(math.pi, device=sample.device))))
 
     log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
 
     if return_dt_and_std_dev_t:
         return prev_sample, log_prob, prev_sample_mean, std_dev_t, sqrt_dt
-    return prev_sample, log_prob, prev_sample_mean, std_dev_t * sqrt_dt
+    return prev_sample, log_prob, prev_sample_mean, std_dev_t
 
 
 class DenoisingStage(PipelineStage):
@@ -290,8 +305,12 @@ class DenoisingStage(PipelineStage):
         rl_latents: list[torch.Tensor] = []
         rl_log_probs: list[torch.Tensor] = []
         rl_kl: list[torch.Tensor] = []
+        rl_noise_preds: list[torch.Tensor] = []
         if rl_data is not None and rl_data.store_trajectory:
-            rl_latents.append(latents)
+            _latent_save = latents.detach()
+            if rl_data.keep_trajectory_on_cpu:
+                _latent_save = _latent_save.cpu()
+            rl_latents.append(_latent_save.clone())
 
         # RL: save transformer forward args so GRPO can replay same forward in _compute_log_prob_for_timestep
         rl_transformer_forward_kwargs: dict[str, Any] | None = None
@@ -367,6 +386,11 @@ class DenoisingStage(PipelineStage):
                 else:
                     t_expand = t.repeat(latent_model_input.shape[0])
                 t_expand = t_expand.to(get_local_torch_device())
+                if os.getenv("DIFFUSIONRL_FASTVIDEO_DANCEGRPO_TIMESTEP_LONG", "0").lower() in ("1", "true", "yes"):
+                    # DanceGRPO feeds int(sigma * 1000) as torch.long into Wan.
+                    # Keep the scheduler timestep `t` unchanged for index lookup; only
+                    # align the transformer conditioning timestep.
+                    t_expand = t_expand.to(torch.long)
 
                 use_meanflow = getattr(self.transformer.config, "use_meanflow", False)
                 if use_meanflow:
@@ -441,47 +465,102 @@ class DenoisingStage(PipelineStage):
                     # support torch dynamo compilation. They pass in
                     # attn_metadata, vllm_config, and num_tokens. We can pass in
                     # fastvideo_args or training_args, and attn_metadata.
-                    batch.is_cfg_negative = False
-                    with set_forward_context(
-                            current_timestep=i,
-                            attn_metadata=attn_metadata,
-                            forward_batch=batch,
-                            # fastvideo_args=fastvideo_args
-                    ):
-                        # Run transformer
-                        noise_pred = current_model(
-                            latent_model_input,
-                            prompt_embeds,
-                            t_expand,
-                            guidance=guidance_expand,
-                            **image_kwargs,
-                            **pos_cond_kwargs,
-                            **action_kwargs,
-                            **camera_kwargs,
-                            **timesteps_r_kwarg,
-                        )
-
-                    if batch.do_classifier_free_guidance:
-                        batch.is_cfg_negative = True
+                    fused_cfg = (
+                        batch.do_classifier_free_guidance
+                        and os.getenv("DIFFUSIONRL_FASTVIDEO_FUSED_CFG", "0").lower() in ("1", "true", "yes")
+                    )
+                    if fused_cfg:
+                        batch.is_cfg_negative = False
+                        fused_timesteps_r_kwarg = {}
+                        for key, value in timesteps_r_kwarg.items():
+                            if torch.is_tensor(value) and value.shape[0] == latent_model_input.shape[0]:
+                                fused_timesteps_r_kwarg[key] = torch.cat([value, value], dim=0)
+                            else:
+                                fused_timesteps_r_kwarg[key] = value
                         with set_forward_context(
                                 current_timestep=i,
                                 attn_metadata=attn_metadata,
                                 forward_batch=batch,
+                                # fastvideo_args=fastvideo_args
                         ):
-                            noise_pred_uncond = current_model(
+                            if isinstance(prompt_embeds, list):
+                                fused_prompt_embeds = prompt_embeds + neg_prompt_embeds
+                            else:
+                                fused_prompt_embeds = torch.cat([prompt_embeds, neg_prompt_embeds], dim=0)
+                            pred = current_model(
+                                torch.cat([latent_model_input, latent_model_input], dim=0),
+                                fused_prompt_embeds,
+                                torch.cat([t_expand, t_expand], dim=0),
+                                guidance=(
+                                    torch.cat([guidance_expand, guidance_expand], dim=0)
+                                    if guidance_expand is not None else None
+                                ),
+                                **image_kwargs,
+                                **pos_cond_kwargs,
+                                **action_kwargs,
+                                **camera_kwargs,
+                                **fused_timesteps_r_kwarg,
+                            )
+                        noise_pred_text, noise_pred_uncond = pred.chunk(2)
+                        # Match DiffusionRL Wan21ForwardPlugin's fp32 CFG
+                        # combine to keep rollout/train log_probs aligned
+                        # (bf16 combine introduces a systematic ~2e-3 gap that
+                        # blows past PPO clip_range=1e-4).
+                        noise_pred = (
+                            noise_pred_uncond.float()
+                            + current_guidance_scale
+                            * (noise_pred_text.float() - noise_pred_uncond.float())
+                        )
+                    else:
+                        batch.is_cfg_negative = False
+                        with set_forward_context(
+                                current_timestep=i,
+                                attn_metadata=attn_metadata,
+                                forward_batch=batch,
+                                # fastvideo_args=fastvideo_args
+                        ):
+                            # Run transformer
+                            noise_pred = current_model(
                                 latent_model_input,
-                                neg_prompt_embeds,
+                                prompt_embeds,
                                 t_expand,
                                 guidance=guidance_expand,
                                 **image_kwargs,
-                                **neg_cond_kwargs,
+                                **pos_cond_kwargs,
                                 **action_kwargs,
                                 **camera_kwargs,
                                 **timesteps_r_kwarg,
                             )
 
-                        noise_pred_text = noise_pred
-                        noise_pred = noise_pred_uncond + current_guidance_scale * (noise_pred_text - noise_pred_uncond)
+                        if batch.do_classifier_free_guidance:
+                            batch.is_cfg_negative = True
+                            with set_forward_context(
+                                    current_timestep=i,
+                                    attn_metadata=attn_metadata,
+                                    forward_batch=batch,
+                            ):
+                                noise_pred_uncond = current_model(
+                                    latent_model_input,
+                                    neg_prompt_embeds,
+                                    t_expand,
+                                    guidance=guidance_expand,
+                                    **image_kwargs,
+                                    **neg_cond_kwargs,
+                                    **action_kwargs,
+                                    **camera_kwargs,
+                                    **timesteps_r_kwarg,
+                                )
+
+                            noise_pred_text = noise_pred
+                            # Match DiffusionRL Wan21ForwardPlugin's fp32 CFG
+                            # combine to keep rollout/train log_probs aligned
+                            # (bf16 combine introduces a systematic ~2e-3 gap
+                            # that blows past PPO clip_range=1e-4).
+                            noise_pred = (
+                                noise_pred_uncond.float()
+                                + current_guidance_scale
+                                * (noise_pred_text.float() - noise_pred_uncond.float())
+                            )
 
                         # Apply guidance rescale if needed
                         if batch.guidance_rescale > 0.0:
@@ -495,18 +574,135 @@ class DenoisingStage(PipelineStage):
                     prev_latents = latents
                     prev_latents_mean = None
                     std_dev_t = None
-                    if rl_data is not None and rl_data.collect_log_probs:
-                        latents, log_prob, prev_latents_mean, std_dev_t, _ = sde_step_with_logprob(
-                            self.scheduler,
-                            noise_pred.float(),
-                            t,
-                            prev_latents.float(),
-                            prev_sample=None,
-                            generator=None,
-                            deterministic=False,
-                            return_dt_and_std_dev_t=True,
+                    # Diagnostic: log noise_pred stats for comparison with training side
+                    if rl_data is not None and rl_data.collect_log_probs and i < 3:
+                        import logging as _logging
+                        _logging.getLogger("fastvideo.denoising").info(
+                            "[rollout-pred-diag] step=%d t=%s pred_mean=%.6f pred_std=%.6f pred_min=%.6f pred_max=%.6f latent_mean=%.6f",
+                            i, t.item() if hasattr(t, 'item') else t,
+                            noise_pred.mean().item(), noise_pred.std().item(),
+                            noise_pred.min().item(), noise_pred.max().item(),
+                            latents.mean().item(),
                         )
+
+                    # Optional: dump rollout-side tensors for offline alignment with
+                    # train-side DIFFUSIONRL_DEBUG_OUTPUT_DIR dumps. Only writes
+                    # rank 0 to avoid races.
+                    _rollout_dump_dir = os.environ.get(
+                        "DIFFUSIONRL_FASTVIDEO_DEBUG_OUTPUT_DIR", ""
+                    ).strip()
+                    if (
+                        rl_data is not None
+                        and rl_data.collect_log_probs
+                        and _rollout_dump_dir
+                        and int(os.environ.get("RANK", "0")) == 0
+                    ):
+                        from pathlib import Path as _RolloutDumpPath
+
+                        _step_dir = _RolloutDumpPath(_rollout_dump_dir) / f"step_{i:03d}"
+                        _step_dir.mkdir(parents=True, exist_ok=True)
+                        for _name, _ten in [
+                            ("noise_pred", noise_pred),
+                            ("noise_pred_text", noise_pred_text if batch.do_classifier_free_guidance else None),
+                            ("noise_pred_uncond", noise_pred_uncond if batch.do_classifier_free_guidance else None),
+                            ("latents_input", latents),
+                            ("prev_latents", prev_latents),
+                        ]:
+                            if _ten is None:
+                                continue
+                            torch.save(_ten.detach().cpu(), _step_dir / f"{_name}.pt")
+                        _scalar_path = _step_dir / "scalars.pt"
+                        torch.save(
+                            {
+                                "step_index": int(i),
+                                "timestep": float(t.item()) if hasattr(t, "item") else float(t),
+                                "guidance_scale": float(current_guidance_scale),
+                            },
+                            _scalar_path,
+                        )
+                    if rl_data is not None and rl_data.collect_log_probs:
+                        if os.getenv("DIFFUSIONRL_FASTVIDEO_USE_SHARED_DANCE_STEP", "1").lower() in (
+                            "1", "true", "yes"
+                        ):
+                            from diffusionrl.sde.runtime import denoising_step
+
+                            step_idx = self.scheduler.index_for_timestep(
+                                t.item() if hasattr(t, "item") else t
+                            )
+                            step_sigmas = self.scheduler.sigmas.to(
+                                prev_latents.device, torch.float32
+                            )
+                            latents, log_prob, prev_latents_mean = denoising_step(
+                                noise_pred=noise_pred,
+                                sample=prev_latents,
+                                sigma=step_sigmas[step_idx],
+                                sigma_next=step_sigmas[step_idx + 1],
+                                eta=float(batch.eta),
+                                sde_type="dance",
+                                sigma_max=float(step_sigmas[0].item()),
+                                step_index=i,
+                            )
+                            if os.getenv("DIFFUSIONRL_FASTVIDEO_INLINE_REPLAY_CHECK", "").lower() in (
+                                "1", "true", "yes", "on"
+                            ):
+                                _, replay_log_prob, _ = denoising_step(
+                                    noise_pred=noise_pred,
+                                    sample=prev_latents,
+                                    sigma=step_sigmas[step_idx],
+                                    sigma_next=step_sigmas[step_idx + 1],
+                                    eta=float(batch.eta),
+                                    prev_sample=latents,
+                                    sde_type="dance",
+                                    sigma_max=float(step_sigmas[0].item()),
+                                    step_index=i,
+                                )
+                                replay_diff = (replay_log_prob - log_prob).detach()
+                                logger.warning(
+                                    "[fastvideo-inline-replay] step=%d mean=%.8f abs_max=%.8f "
+                                    "native_lp=%.8f replay_lp=%.8f",
+                                    i,
+                                    replay_diff.mean().item(),
+                                    replay_diff.abs().max().item(),
+                                    log_prob.mean().item(),
+                                    replay_log_prob.mean().item(),
+                                )
+                            std_dev_t = None
+                        else:
+                            latents, log_prob, prev_latents_mean, std_dev_t, _ = sde_step_with_logprob(
+                                self.scheduler,
+                                noise_pred.float(),
+                                t,
+                                prev_latents.float(),
+                                prev_sample=None,
+                                generator=None,
+                                deterministic=False,
+                                return_dt_and_std_dev_t=True,
+                            )
                         rl_log_probs.append(log_prob)
+                        if rl_data is not None and rl_data.collect_noise_preds:
+                            # Save the post-CFG combined noise_pred (already
+                            # fp32). Move to CPU when keep_trajectory_on_cpu to
+                            # avoid GPU memory blowup over 20 steps.
+                            _np_save = noise_pred.detach()
+                            if rl_data.keep_trajectory_on_cpu:
+                                _np_save = _np_save.cpu()
+                            rl_noise_preds.append(_np_save.clone())
+                        # Dump SDE-step outputs for offline alignment too.
+                        if (
+                            _rollout_dump_dir
+                            and int(os.environ.get("RANK", "0")) == 0
+                        ):
+                            from pathlib import Path as _RolloutDumpPath2
+
+                            _post_dir = _RolloutDumpPath2(_rollout_dump_dir) / f"step_{i:03d}"
+                            _post_dir.mkdir(parents=True, exist_ok=True)
+                            torch.save(latents.detach().cpu(), _post_dir / "latents_output.pt")
+                            torch.save(log_prob.detach().cpu(), _post_dir / "log_prob.pt")
+                            if prev_latents_mean is not None:
+                                torch.save(
+                                    prev_latents_mean.detach().cpu(),
+                                    _post_dir / "prev_sample_mean.pt",
+                                )
                     else:
                         # For non-RL inference, use scheduler.step()
                         latents = self.scheduler.step(noise_pred, t, latents, **extra_step_kwargs, return_dict=False)[0]
@@ -583,7 +779,10 @@ class DenoisingStage(PipelineStage):
                 if rl_data is not None:
                     rl_timesteps.append(t)
                     if rl_data.store_trajectory:
-                        rl_latents.append(latents)
+                        _latent_save = latents.detach()
+                        if rl_data.keep_trajectory_on_cpu:
+                            _latent_save = _latent_save.cpu()
+                        rl_latents.append(_latent_save.clone())
                     if rl_data.collect_kl and rl_data.kl_reward <= 0:
                         rl_kl.append(torch.zeros(latents.shape[0], device=latents.device, dtype=latents.dtype))
 
@@ -616,6 +815,52 @@ class DenoisingStage(PipelineStage):
                 rl_data.log_probs = torch.stack(rl_log_probs, dim=1)
                 if rl_data.keep_trajectory_on_cpu:
                     rl_data.log_probs = rl_data.log_probs.cpu()
+            if rl_noise_preds:
+                rl_data.noise_preds = torch.stack(rl_noise_preds, dim=1)
+                if rl_data.keep_trajectory_on_cpu:
+                    rl_data.noise_preds = rl_data.noise_preds.cpu()
+            if (
+                os.getenv("DIFFUSIONRL_FASTVIDEO_RLDATA_RETURN_CHECK", "").lower()
+                in ("1", "true", "yes", "on")
+                and rl_data.store_trajectory
+                and rl_data.trajectory_latents is not None
+                and rl_data.noise_preds is not None
+                and rl_data.log_probs is not None
+            ):
+                try:
+                    from diffusionrl.sde.runtime import denoising_step
+
+                    step_sigmas = self.scheduler.sigmas.to(torch.float32)
+                    traj_f = rl_data.trajectory_latents.to(torch.float32)
+                    pred_f = rl_data.noise_preds.to(torch.float32)
+                    native_lp = rl_data.log_probs.to(torch.float32)
+                    replays: list[torch.Tensor] = []
+                    for j in range(int(native_lp.shape[1])):
+                        _, replay_lp_j, _ = denoising_step(
+                            noise_pred=pred_f[:, j],
+                            sample=traj_f[:, j],
+                            sigma=step_sigmas[j],
+                            sigma_next=step_sigmas[j + 1],
+                            eta=float(batch.eta),
+                            prev_sample=traj_f[:, j + 1],
+                            sde_type="dance",
+                            sigma_max=float(step_sigmas[0].item()),
+                            step_index=j,
+                        )
+                        replays.append(replay_lp_j.detach().cpu())
+                    replay_lp = torch.stack(replays, dim=1)
+                    diff = replay_lp - native_lp.cpu()
+                    logger.warning(
+                        "[fastvideo-rldata-return-check] mean=%.8f abs_max=%.8f "
+                        "traj=%s pred=%s lp=%s",
+                        diff.mean().item(),
+                        diff.abs().max().item(),
+                        tuple(rl_data.trajectory_latents.shape),
+                        tuple(rl_data.noise_preds.shape),
+                        tuple(rl_data.log_probs.shape),
+                    )
+                except Exception as exc:
+                    logger.warning("FastVideo RLData return check failed: %s", exc)
             if rl_kl:
                 rl_data.kl = torch.stack(rl_kl, dim=1)
                 if rl_data.keep_trajectory_on_cpu:

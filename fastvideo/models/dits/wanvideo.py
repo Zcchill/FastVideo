@@ -687,7 +687,9 @@ class WanTransformer3DModel(BaseDiT):
         if current_platform.is_mps() or current_platform.is_npu():
             encoder_hidden_states = encoder_hidden_states.to(orig_dtype)
         else:
-            encoder_hidden_states = encoder_hidden_states # cast to orig_dtype for MPS & NPU
+            # Cast to orig_dtype unconditionally: under autocast + FSDP training,
+            # condition_embedder may output a dtype that differs from hidden_states.
+            encoder_hidden_states = encoder_hidden_states.to(orig_dtype)
 
         assert encoder_hidden_states.dtype == orig_dtype
 

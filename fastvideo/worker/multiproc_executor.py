@@ -135,10 +135,35 @@ class MultiprocExecutor(Executor):
         # Get extra dict (contains audio, peak_memory_mb, etc.)
         extra = responses[0].get("extra", {})
 
-        result_batch = ForwardBatch(data_type=forward_batch.data_type,
-                                    output=output,
-                                    logging_info=logging_info,
-                                    extra=extra)
+        # 2026-04-24 PR#1222 native-logprob path: carry rl_data + trajectory
+        # fields from the worker response. Previously this path reconstructed
+        # ForwardBatch with only output/logging_info/extra, silently dropping
+        # rl_data and trajectory tensors and triggering the
+        # "RolloutSamples contract violation: trajectories required but
+        # missing" error in diffusionrl's RolloutActor contract validator.
+        rl_data = responses[0].get("rl_data")
+        trajectory_latents = responses[0].get("trajectory_latents")
+        trajectory_timesteps = responses[0].get("trajectory_timesteps")
+
+        result_batch_kwargs: dict[str, Any] = dict(
+            data_type=forward_batch.data_type,
+            output=output,
+            logging_info=logging_info,
+            extra=extra,
+            trajectory_latents=trajectory_latents,
+            trajectory_timesteps=trajectory_timesteps,
+        )
+        if rl_data is not None:
+            result_batch_kwargs["rl_data"] = rl_data
+        result_batch = ForwardBatch(**result_batch_kwargs)
+
+        # RL text conditioning: restore the prompt embeddings carried over the
+        # pipe (see worker_busy_loop). Set post-construction to avoid tripping
+        # ForwardBatch.__post_init__ on None list-typed fields.
+        result_batch.prompt_embeds = responses[0].get("prompt_embeds") or []
+        result_batch.negative_prompt_embeds = responses[0].get("negative_prompt_embeds")
+        result_batch.prompt_attention_mask = responses[0].get("prompt_attention_mask")
+        result_batch.negative_attention_mask = responses[0].get("negative_attention_mask")
 
         return result_batch
 
@@ -241,6 +266,16 @@ class MultiprocExecutor(Executor):
         for i, response in enumerate(responses):
             if response["status"] != "lora_adapter_set":
                 raise RuntimeError(f"Worker {i} failed to set LoRA adapter to {lora_path}")
+
+    def update_transformer_weights(self, state_dict: dict[str, Any]) -> None:
+        """Broadcast a full-parameter state_dict to every worker's transformer."""
+        responses = self.collective_rpc("update_transformer_weights",
+                                        kwargs={"state_dict": state_dict})
+        for i, response in enumerate(responses):
+            if response.get("status") != "transformer_weights_updated":
+                raise RuntimeError(
+                    f"Worker {i} failed to update transformer weights: {response}"
+                )
 
     def unmerge_lora_weights(self) -> None:
         responses = self.collective_rpc("unmerge_lora_weights", kwargs={})
@@ -689,10 +724,41 @@ class WorkerMultiprocProc:
                         result = output_batch.output
                         extra = output_batch.extra or {}
                         extra["peak_memory_mb"] = (torch.cuda.max_memory_allocated() / (1024 * 1024))
+
+                        # RL text conditioning: detach + move embeds to CPU so they
+                        # cross the pipe as plain tensors (no CUDA-IPC lifetime
+                        # coupling to this worker).
+                        def _cpu_list(x):
+                            if x is None:
+                                return None
+                            if isinstance(x, (list, tuple)):
+                                return [t.detach().cpu() if torch.is_tensor(t) else t for t in x]
+                            return x.detach().cpu() if torch.is_tensor(x) else x
+                        _pe = _cpu_list(output_batch.prompt_embeds)
+                        _npe = _cpu_list(output_batch.negative_prompt_embeds)
+                        _pam = _cpu_list(output_batch.prompt_attention_mask)
+                        _nam = _cpu_list(output_batch.negative_attention_mask)
+                        # 2026-04-24 PR#1222 native-logprob path: propagate rl_data +
+                        # trajectory fields across the worker→driver pipe. Previously
+                        # the driver reconstructed ForwardBatch without these and the
+                        # native on-policy log_probs/trajectory were silently dropped,
+                        # causing RolloutSamples contract violation in diffusionrl.
                         self.pipe.send({
                             "output_batch": result,
                             "logging_info": logging_info,
                             "extra": extra,
+                            "rl_data": output_batch.rl_data,
+                            "trajectory_latents": output_batch.trajectory_latents,
+                            "trajectory_timesteps": output_batch.trajectory_timesteps,
+                            # RL text conditioning: carry the prompt embeddings the
+                            # pipeline actually denoised with so an external RL
+                            # trainer can replay the policy on-policy. Without this
+                            # the driver reconstructs ForwardBatch without them and
+                            # the (list-typed) embeds are silently dropped.
+                            "prompt_embeds": _pe,
+                            "negative_prompt_embeds": _npe,
+                            "prompt_attention_mask": _pam,
+                            "negative_attention_mask": _nam,
                         })
                     else:
                         result = self.worker.execute_method(method, *args, **kwargs)

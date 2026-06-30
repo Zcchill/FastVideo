@@ -7,6 +7,7 @@ This module contains implementations of timestep preparation stages for diffusio
 
 import inspect
 
+import numpy as np
 import torch
 
 from fastvideo.distributed import get_local_torch_device
@@ -79,6 +80,7 @@ class TimestepPreparationStage(PipelineStage):
                 raise ValueError(
                     f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
                     f" sigmas schedules. Please check whether you are using the correct scheduler.")
+            sigmas = np.asarray(sigmas, dtype=np.float32)
             scheduler.set_timesteps(sigmas=sigmas, device=device, **extra_set_timesteps_kwargs)
             timesteps = scheduler.timesteps
         else:
