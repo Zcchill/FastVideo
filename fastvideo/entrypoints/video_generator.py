@@ -776,6 +776,24 @@ class VideoGenerator:
     def set_lora_adapter(self, lora_nickname: str, lora_path: str | None = None) -> None:
         self.executor.set_lora_adapter(lora_nickname, lora_path)
 
+    def update_transformer_weights_from_path(self, checkpoint_path: str) -> None:
+        """Hot-swap the transformer with a full-parameter state_dict file.
+
+        2026-04-24 added for diffusionrl FSDP weight sync. The training
+        actor publishes a ``torch.save``-format file at
+        ``weights_v{N}_{time_ns}`` via ``publish_checkpoint_atomic``;
+        this entrypoint loads it into every worker's transformer,
+        bypassing the LoRA path (which was silently no-op'ing full-param
+        keys and also raising on the 2nd sync).
+        """
+        import torch
+        state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not isinstance(state_dict, dict):
+            raise TypeError(
+                f"update_transformer_weights_from_path expected dict, got {type(state_dict)!r}"
+            )
+        self.executor.update_transformer_weights(state_dict)
+
     def unmerge_lora_weights(self) -> None:
         """
         Use unmerged weights for inference to produce videos that align with 

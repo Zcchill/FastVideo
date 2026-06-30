@@ -308,6 +308,16 @@ class LoRAPipeline(ComposedPipelineBase):
             lora_local_path = maybe_download_lora(lora_path)
             lora_state_dict = load_file(lora_local_path)
 
+            # 2026-04-24 defensive: clear any previously loaded entries for
+            # this adapter nickname before re-filling. Without this,
+            # reloading the same nickname (e.g. diffusionrl repeatedly
+            # publishing a fresh tmpdir to ``set_lora_adapter('rl_adapter',
+            # ...)`` on every weight sync) raises "Target name ... already
+            # exists". The merge pass below uses the latest entries, so
+            # wiping the prior set is safe.
+            if lora_nickname in self.lora_adapters:
+                self.lora_adapters[lora_nickname].clear()
+
             # Map the hf layer names to our custom layer names
             param_names_mapping_fn = get_param_names_mapping(self.modules["transformer"].param_names_mapping)
             lora_param_names_mapping_fn = get_param_names_mapping(self.modules["transformer"].lora_param_names_mapping)

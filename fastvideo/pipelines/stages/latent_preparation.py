@@ -127,6 +127,9 @@ class LatentPreparationStage(PipelineStage):
                 f"You have passed a list of generators of length {len(generator)}, but requested an effective batch"
                 f" size of {batch_size}. Make sure the batch size matches the length of the generators.")
         # Generate or use provided latents
+        dancegrpo_cuda_noise = os.getenv(
+            "DIFFUSIONRL_FASTVIDEO_DANCEGRPO_CUDA_NOISE", "0"
+        ).lower() in ("1", "true", "yes")
         if latents is None:
             # If doing RL training, latents should be generated without seed
             # if batch.rl_data is not None:
@@ -134,7 +137,37 @@ class LatentPreparationStage(PipelineStage):
 
             # Handle batch processing: if generator is a list, generate latents for each item separately
             # This ensures each batch item gets unique randomness from its own generator
-            if isinstance(generator, list) and len(generator) > 1:
+            if dancegrpo_cuda_noise:
+                # DanceGRPO/DiffusionRL direct sampling creates bf16 noise on
+                # CUDA after seeding the CUDA RNG. FastVideo defaults to CPU
+                # generators for portability, which changes the initial latent.
+                latent_dtype = next(self.transformer.parameters()).dtype
+                seeds = getattr(batch, "seeds", None) or [batch.seed + i for i in range(batch_size)]
+                rank_same_noise = os.getenv(
+                    "DIFFUSIONRL_FASTVIDEO_DANCEGRPO_RANK_SAME_NOISE", "0"
+                ).lower() in ("1", "true", "yes")
+                if rank_same_noise:
+                    noise_ranks = max(1, int(os.getenv("DIFFUSIONRL_FASTVIDEO_DANCEGRPO_NOISE_RANKS", "1")))
+                    group_size = max(1, (batch_size + noise_ranks - 1) // noise_ranks)
+                    base_seed = int(batch.seed)
+                    seeds = [
+                        base_seed + min(idx // group_size, noise_ranks - 1)
+                        for idx in range(batch_size)
+                    ]
+                latents_list = []
+                for seed in seeds[:batch_size]:
+                    single_shape = (1, ) + shape[1:]
+                    cuda_generator = torch.Generator(device=device).manual_seed(int(seed))
+                    latents_list.append(
+                        randn_tensor(
+                            single_shape,
+                            generator=cuda_generator,
+                            device=device,
+                            dtype=latent_dtype,
+                        )
+                    )
+                latents = torch.cat(latents_list, dim=0)
+            elif isinstance(generator, list) and len(generator) > 1:
                 # Generate latents for each batch item with its own generator
                 latents_list = []
                 for b in range(batch_size):

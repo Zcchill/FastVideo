@@ -17,7 +17,6 @@ import torch
 import torch.nn as nn
 
 from fastvideo.logger import init_logger
-from fastvideo.training.rl.rewards.ocr import OcrScorerVideo
 from fastvideo.training.rl.rewards.base import BaseRewardModel
 
 logger = init_logger(__name__)
@@ -263,7 +262,13 @@ def create_reward_models(reward_models: dict, device: str = "cuda") -> MultiRewa
 
         elif reward_type == "paddle_ocr":
             logger.info("Creating PaddleOCR reward model")
+            from fastvideo.training.rl.rewards.ocr import OcrScorerVideo
             model = OcrScorerVideo(device=device)
+
+        elif reward_type == "hpsv2":
+            logger.info("Creating HPSv2 reward model")
+            from fastvideo.training.rl.rewards.hpsv2 import HPSv2RewardModel
+            model = HPSv2RewardModel(device=device)
 
         elif reward_type == "video_score":
             # TODO: Implement VideoScore reward model (Phase 2)

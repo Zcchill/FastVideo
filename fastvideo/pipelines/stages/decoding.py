@@ -4,6 +4,7 @@ Decoding stage for diffusion pipelines.
 """
 
 import weakref
+import os
 
 import torch
 
@@ -201,7 +202,20 @@ class DecodingStage(PipelineStage):
                 pipeline.add_module("vae", self.vae)
             fastvideo_args.model_loaded["vae"] = True
 
-        frames = batch.latents if fastvideo_args.output_type == "latent" else self.decode(batch.latents, fastvideo_args)
+        if fastvideo_args.output_type == "latent":
+            frames = batch.latents
+        else:
+            decode_batch = int(os.getenv("FASTVIDEO_VAE_DECODE_BATCH", "4"))
+            if decode_batch > 0 and batch.latents.shape[0] > decode_batch:
+                decoded_chunks = []
+                for start in range(0, batch.latents.shape[0], decode_batch):
+                    decoded_chunks.append(
+                        self.decode(batch.latents[start:start + decode_batch], fastvideo_args)
+                    )
+                    torch.cuda.empty_cache()
+                frames = torch.cat(decoded_chunks, dim=0)
+            else:
+                frames = self.decode(batch.latents, fastvideo_args)
 
         # decode trajectory latents if needed
         if batch.return_trajectory_decoded:

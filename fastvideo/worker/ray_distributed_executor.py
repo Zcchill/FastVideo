@@ -303,10 +303,18 @@ class RayDistributedExecutor(Executor):
         if envs.FASTVIDEO_STAGE_LOGGING:
             logging_info = responses[0].logging_info
 
+        # 2026-04-24 PR#1222 native-logprob path: propagate rl_data + trajectory
+        # fields from the worker's response. Previously this method dropped
+        # rl_data on the floor, which silenced native log_probs/trajectory and
+        # triggered "RolloutSamples contract violation: trajectories required
+        # but missing" in diffusionrl's RolloutActor contract validator.
         result_batch = ForwardBatch(
             data_type=forward_batch.data_type,
             output=output,
             logging_info=logging_info,
+            rl_data=responses[0].rl_data,
+            trajectory_latents=responses[0].trajectory_latents,
+            trajectory_timesteps=responses[0].trajectory_timesteps,
         )
         return result_batch
 
@@ -319,6 +327,18 @@ class RayDistributedExecutor(Executor):
         for i, response in enumerate(responses):
             if response["status"] != "lora_adapter_set":
                 raise RuntimeError(f"Worker {i} failed to set LoRA adapter to {lora_path}")
+
+    def update_transformer_weights(self, state_dict: dict[str, Any]) -> None:
+        """Broadcast a full-parameter state_dict to every worker's transformer."""
+        responses = self.collective_rpc(
+            "update_transformer_weights",
+            kwargs={"state_dict": state_dict},
+        )
+        for i, response in enumerate(responses):
+            if response.get("status") != "transformer_weights_updated":
+                raise RuntimeError(
+                    f"Worker {i} failed to update transformer weights: {response}"
+                )
 
     def unmerge_lora_weights(self) -> None:
         responses = self.collective_rpc("unmerge_lora_weights", kwargs={})

@@ -79,6 +79,13 @@ class ForwardBatch:
         kl: torch.Tensor | None = None
         trajectory_latents: torch.Tensor | None = None
         trajectory_timesteps: torch.Tensor | None = None
+        # Per-step combined noise_pred (post-CFG). Optional; populated only when
+        # collect_noise_preds=True. Shape: [B, num_inference_steps, C, T, H, W].
+        # Used for offline ratio-alignment validation: TrainingActor can swap
+        # in this rollout-side prediction to verify the rollout/train log_prob
+        # gap is purely due to transformer-implementation mismatch.
+        collect_noise_preds: bool = False
+        noise_preds: torch.Tensor | None = None
         # Saved transformer forward args from DenoisingStage for matching GRPO loss forward pass.
         # transformer_forward_contexts: one dict per timestep with keys current_timestep (int), attn_metadata (optional).
         transformer_forward_contexts: list[dict[str, Any]] | None = None

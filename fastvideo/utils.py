@@ -803,12 +803,18 @@ def set_random_seed(seed: int) -> None:
 
 @lru_cache(maxsize=1)
 def is_vsa_available() -> bool:
-    return importlib.util.find_spec("fastvideo_kernel.ops") is not None
+    try:
+        return importlib.util.find_spec("fastvideo_kernel.ops") is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
 
 
 @lru_cache(maxsize=1)
 def is_vmoba_available() -> bool:
-    if importlib.util.find_spec("fastvideo_kernel.vmoba") is None:
+    try:
+        if importlib.util.find_spec("fastvideo_kernel.vmoba") is None:
+            return False
+    except (ModuleNotFoundError, ValueError):
         return False
     try:
         import flash_attn
