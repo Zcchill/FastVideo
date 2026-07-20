@@ -75,6 +75,16 @@ class ForwardBatch:
         kl_reward: float = 0.0
         store_trajectory: bool = True
         keep_trajectory_on_cpu: bool = False
+        # SDE window: denoising step indices that draw exploration (SDE) noise.
+        # None => every step is SDE (legacy behaviour). When set (e.g. the first
+        # half from AllSDEScheduler.timestep_fraction), steps OUTSIDE the window
+        # run as a deterministic Euler step so the video settles cleanly instead
+        # of being over-noised on the low-sigma tail (which collapses reward /
+        # sample diversity). Must match the trainer's replay sde_indices.
+        sde_step_indices: list[int] | None = None
+        # UniRL SDE kernel used for rollout transitions/log-probs. FastVideo
+        # supports the two Gaussian kernels used by WAN training.
+        sde_type: str = "dance"
         log_probs: torch.Tensor | None = None
         kl: torch.Tensor | None = None
         trajectory_latents: torch.Tensor | None = None

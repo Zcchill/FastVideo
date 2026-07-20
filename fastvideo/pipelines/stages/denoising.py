@@ -56,13 +56,17 @@ def sde_step_with_logprob(
     deterministic: bool = False,
     return_pixel_log_prob: bool = False,
     return_dt_and_std_dev_t: bool = False,
+    eta: float | None = None,
+    sde_type: str = "dance",
 ) -> tuple[torch.Tensor, ...]:
     """
     Predict the sample from the previous timestep by reversing the SDE and
     compute log probabilities for the transition.
 
-    Uses DanceGRPO flux_step formulas (sde_solver=True) for exact alignment
-    with the training-side DanceSDEStrategy.
+    Uses the Flow/Dance SDE formulas expected by external RL trainers.
+
+    ``eta`` should be passed explicitly from the sampling request so rollout
+    generation and trainer replay use the same exploration scale.
     """
     if isinstance(timestep, torch.Tensor):
         if timestep.ndim == 0:
@@ -77,24 +81,33 @@ def sde_step_with_logprob(
     sigma = sigmas[step_indices].view(-1, 1, 1, 1, 1)
     sigma_next = sigmas[prev_step_indices].view(-1, 1, 1, 1, 1)
 
-    # Retrieve eta from scheduler config (DanceGRPO default: 0.3)
-    eta = getattr(scheduler.config, 'eta', None)
+    if eta is None:
+        eta = getattr(scheduler.config, 'eta', None)
     if eta is None:
         eta = float(os.environ.get('DIFFUSIONRL_SDE_ETA', '0.3'))
+    eta = float(eta)
 
-    # DanceGRPO flux_step formulas (sde_solver=True):
     dsigma = sigma_next - sigma              # negative
     delta_t = sigma - sigma_next             # positive
-    std_dev_t = eta * torch.sqrt(delta_t)    # exploration noise scale
+    kernel = str(sde_type).lower()
+    if kernel == "flow":
+        # Guard the singular sigma==1 endpoint with the next schedule value,
+        # matching the trainer's Flow SDE implementation.
+        sigma_max = sigmas[1].reshape(1, 1, 1, 1, 1)
+        sigma_for_denom = torch.where(sigma == 1, sigma_max, sigma)
+        diffusion_coeff = torch.sqrt(sigma / (1 - sigma_for_denom)) * eta
+    elif kernel == "dance":
+        diffusion_coeff = torch.full_like(sigma, eta)
+    else:
+        raise ValueError(f"Unsupported RL SDE type: {sde_type!r}")
 
-    # Euler step
-    prev_sample_mean = sample + dsigma * model_output
-
-    # SDE score correction
-    pred_original_sample = sample - sigma * model_output
-    score_estimate = -(sample - pred_original_sample * (1 - sigma)) / (sigma**2)
-    log_term = -0.5 * eta**2 * score_estimate
-    prev_sample_mean = prev_sample_mean + log_term * dsigma
+    prev_sample_mean = (
+        sample * (1 + diffusion_coeff**2 / (2 * sigma) * dsigma)
+        + model_output
+        * (1 + diffusion_coeff**2 * (1 - sigma) / (2 * sigma))
+        * dsigma
+    )
+    transition_std = diffusion_coeff * torch.sqrt(delta_t)
 
     if prev_sample is not None and generator is not None:
         raise ValueError("Cannot pass both generator and prev_sample. Please make sure that either `generator` or"
@@ -109,7 +122,7 @@ def sde_step_with_logprob(
             device=model_output.device,
             dtype=model_output.dtype,
         )
-        prev_sample = prev_sample_mean + std_dev_t * variance_noise
+        prev_sample = prev_sample_mean + transition_std * variance_noise
 
     if deterministic:
         prev_sample = sample + dsigma * model_output
@@ -118,17 +131,15 @@ def sde_step_with_logprob(
     if return_pixel_log_prob:
         raise NotImplementedError("Pixel-level log prob is not supported in this helper.")
 
-    # DanceGRPO log_prob: N(prev_sample | mean, std_dev_t^2)
-    # Note: std_dev_t (NOT std_dev_t * sqrt_dt) is the Gaussian std
-    log_prob = (-((prev_sample.detach() - prev_sample_mean)**2) / (2 * (std_dev_t**2)) -
-                torch.log(std_dev_t + 1e-8) -
+    log_prob = (-((prev_sample.detach() - prev_sample_mean)**2) / (2 * (transition_std**2)) -
+                torch.log(transition_std + 1e-8) -
                 torch.log(torch.sqrt(2 * torch.as_tensor(math.pi, device=sample.device))))
 
     log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
 
     if return_dt_and_std_dev_t:
-        return prev_sample, log_prob, prev_sample_mean, std_dev_t, sqrt_dt
-    return prev_sample, log_prob, prev_sample_mean, std_dev_t
+        return prev_sample, log_prob, prev_sample_mean, transition_std, sqrt_dt
+    return prev_sample, log_prob, prev_sample_mean, transition_std
 
 
 class DenoisingStage(PipelineStage):
@@ -620,66 +631,38 @@ class DenoisingStage(PipelineStage):
                             },
                             _scalar_path,
                         )
-                    if rl_data is not None and rl_data.collect_log_probs:
-                        if os.getenv("DIFFUSIONRL_FASTVIDEO_USE_SHARED_DANCE_STEP", "1").lower() in (
-                            "1", "true", "yes"
-                        ):
-                            from diffusionrl.sde.runtime import denoising_step
-
-                            step_idx = self.scheduler.index_for_timestep(
-                                t.item() if hasattr(t, "item") else t
-                            )
-                            step_sigmas = self.scheduler.sigmas.to(
-                                prev_latents.device, torch.float32
-                            )
-                            latents, log_prob, prev_latents_mean = denoising_step(
-                                noise_pred=noise_pred,
-                                sample=prev_latents,
-                                sigma=step_sigmas[step_idx],
-                                sigma_next=step_sigmas[step_idx + 1],
-                                eta=float(batch.eta),
-                                sde_type="dance",
-                                sigma_max=float(step_sigmas[0].item()),
-                                step_index=i,
-                            )
-                            if os.getenv("DIFFUSIONRL_FASTVIDEO_INLINE_REPLAY_CHECK", "").lower() in (
-                                "1", "true", "yes", "on"
-                            ):
-                                _, replay_log_prob, _ = denoising_step(
-                                    noise_pred=noise_pred,
-                                    sample=prev_latents,
-                                    sigma=step_sigmas[step_idx],
-                                    sigma_next=step_sigmas[step_idx + 1],
-                                    eta=float(batch.eta),
-                                    prev_sample=latents,
-                                    sde_type="dance",
-                                    sigma_max=float(step_sigmas[0].item()),
-                                    step_index=i,
-                                )
-                                replay_diff = (replay_log_prob - log_prob).detach()
-                                logger.warning(
-                                    "[fastvideo-inline-replay] step=%d mean=%.8f abs_max=%.8f "
-                                    "native_lp=%.8f replay_lp=%.8f",
-                                    i,
-                                    replay_diff.mean().item(),
-                                    replay_diff.abs().max().item(),
-                                    log_prob.mean().item(),
-                                    replay_log_prob.mean().item(),
-                                )
-                            std_dev_t = None
-                        else:
+                    if rl_data is not None:
+                        # Apply SDE only on the external trainer's resolved
+                        # exploration window, followed by a deterministic Euler
+                        # tail. Replay and native modes generate identically;
+                        # native additionally retains transition log-probs.
+                        sde_steps = getattr(rl_data, "sde_step_indices", None)
+                        is_sde_step = sde_steps is None or i in sde_steps
+                        if is_sde_step:
                             latents, log_prob, prev_latents_mean, std_dev_t, _ = sde_step_with_logprob(
                                 self.scheduler,
                                 noise_pred.float(),
                                 t,
                                 prev_latents.float(),
                                 prev_sample=None,
-                                generator=None,
-                                deterministic=False,
+                                generator=batch.generator,
                                 return_dt_and_std_dev_t=True,
+                                eta=float(batch.eta),
+                                sde_type=getattr(rl_data, "sde_type", "dance"),
                             )
-                        rl_log_probs.append(log_prob)
-                        if rl_data is not None and rl_data.collect_noise_preds:
+                            if rl_data.collect_log_probs:
+                                rl_log_probs.append(log_prob)
+                        else:
+                            step_index = self.scheduler.index_for_timestep(
+                                t.item() if isinstance(t, torch.Tensor) else t
+                            )
+                            sigmas = self.scheduler.sigmas.to(
+                                prev_latents.device, prev_latents.dtype
+                            )
+                            sigma = sigmas[step_index]
+                            sigma_next = sigmas[step_index + 1]
+                            latents = prev_latents + (sigma_next - sigma) * noise_pred
+                        if rl_data.collect_log_probs and rl_data.collect_noise_preds:
                             # Save the post-CFG combined noise_pred (already
                             # fp32). Move to CPU when keep_trajectory_on_cpu to
                             # avoid GPU memory blowup over 20 steps.
@@ -689,7 +672,9 @@ class DenoisingStage(PipelineStage):
                             rl_noise_preds.append(_np_save.clone())
                         # Dump SDE-step outputs for offline alignment too.
                         if (
-                            _rollout_dump_dir
+                            is_sde_step
+                            and rl_data.collect_log_probs
+                            and _rollout_dump_dir
                             and int(os.environ.get("RANK", "0")) == 0
                         ):
                             from pathlib import Path as _RolloutDumpPath2
