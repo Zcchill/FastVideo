@@ -75,16 +75,13 @@ class StreamingResult:
 
 class MultiprocExecutor(Executor):
 
+    _MAX_PORT_ATTEMPTS = 5
+
     def _init_executor(self) -> None:
         self.world_size = self.fastvideo_args.num_gpus
         self.shutting_down = False
 
         set_multiproc_executor_envs()
-
-        # Check if master_port is provided in fastvideo_args
-        master_port = get_open_port(self.fastvideo_args.master_port)
-        distributed_init_method = get_distributed_init_method(get_loopback_ip(), master_port)
-        logger.info("Use master port: %s", master_port)
 
         # Create streaming queues BEFORE spawning workers
         ctx = get_mp_context()
@@ -92,6 +89,42 @@ class MultiprocExecutor(Executor):
         self._streaming_output_queue: Queue | None = ctx.Queue()
         self._streaming_enabled = False
 
+        self.workers = self._start_workers_with_port_retry()
+
+        # Register shutdown on exit
+        atexit.register(self.shutdown)
+
+    def _start_workers_with_port_retry(self) -> list[WorkerProcHandle]:
+        requested_port = self.fastvideo_args.master_port
+        for attempt in range(1, self._MAX_PORT_ATTEMPTS + 1):
+            # The initial availability check has a close-before-TCPStore-bind
+            # race. After a collision, ask the OS for a fresh ephemeral port.
+            port_hint = requested_port if attempt == 1 else None
+            master_port = get_open_port(port_hint)
+            distributed_init_method = get_distributed_init_method(get_loopback_ip(), master_port)
+            logger.info("Use master port: %s", master_port)
+
+            try:
+                return self._start_workers(distributed_init_method)
+            except Exception as exc:
+                if not self._is_address_in_use_error(exc) or attempt == self._MAX_PORT_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "TCPStore port %s was claimed during worker startup; "
+                    "retrying with a new port (%s/%s)",
+                    master_port,
+                    attempt,
+                    self._MAX_PORT_ATTEMPTS,
+                )
+
+        raise RuntimeError("unreachable")
+
+    @staticmethod
+    def _is_address_in_use_error(exc: BaseException) -> bool:
+        message = str(exc).lower()
+        return "eaddrinuse" in message or "address already in use" in message
+
+    def _start_workers(self, distributed_init_method: str) -> list[WorkerProcHandle]:
         unready_workers: list[UnreadyWorkerProcHandle] = []
         success = False
         try:
@@ -109,17 +142,19 @@ class MultiprocExecutor(Executor):
 
             # Workers must be created before wait_for_ready to avoid
             # deadlock, since worker.init_device() does a device sync.
-            self.workers = WorkerMultiprocProc.wait_for_ready(unready_workers)
+            workers = WorkerMultiprocProc.wait_for_ready(unready_workers)
 
             success = True
+            return workers
         finally:
             if not success:
                 # Clean up the worker procs if there was a failure.
-                # Close death_writers first to signal workers to exit
                 self._ensure_worker_termination([uw.proc for uw in unready_workers])
-
-        # Register shutdown on exit
-        atexit.register(self.shutdown)
+                for unready_worker in unready_workers:
+                    with contextlib.suppress(Exception):
+                        unready_worker.pipe.close()
+                    with contextlib.suppress(Exception):
+                        unready_worker.ready_pipe.close()
 
     def execute_forward(self, forward_batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         responses = self.collective_rpc("execute_forward",
@@ -269,13 +304,10 @@ class MultiprocExecutor(Executor):
 
     def update_transformer_weights(self, state_dict: dict[str, Any]) -> None:
         """Broadcast a full-parameter state_dict to every worker's transformer."""
-        responses = self.collective_rpc("update_transformer_weights",
-                                        kwargs={"state_dict": state_dict})
+        responses = self.collective_rpc("update_transformer_weights", kwargs={"state_dict": state_dict})
         for i, response in enumerate(responses):
             if response.get("status") != "transformer_weights_updated":
-                raise RuntimeError(
-                    f"Worker {i} failed to update transformer weights: {response}"
-                )
+                raise RuntimeError(f"Worker {i} failed to update transformer weights: {response}")
 
     def unmerge_lora_weights(self) -> None:
         responses = self.collective_rpc("unmerge_lora_weights", kwargs={})
@@ -593,22 +625,7 @@ class WorkerMultiprocProc:
             worker.worker_busy_loop()
 
         except Exception as exc:
-            if ready_pipe is not None:
-                logger.exception("WorkerMultiprocProc failed to start.")
-                # Send error status to parent before closing pipe
-                try:
-                    traceback_str = get_exception_traceback()
-                    ready_pipe.send({
-                        "status": "ERROR",
-                        "error": str(exc),
-                        "traceback": traceback_str,
-                        "rank": rank,
-                    })
-                except Exception:
-                    # If sending fails, at least log it
-                    pass
-            else:
-                logger.exception("WorkerMultiprocProc failed.")
+            WorkerMultiprocProc.report_worker_failure(exc, ready_pipe, rank, parent_process)
 
             # The parent sends a SIGTERM to all worker processes if
             # any worker dies. Set this value so we don't re-throw
@@ -616,8 +633,6 @@ class WorkerMultiprocProc:
             shutdown_requested = True
             traceback = get_exception_traceback()
             logger.error("Worker %d hit an exception: %s", rank, traceback)
-            if parent_process:
-                parent_process.send_signal(signal.SIGQUIT)
 
         finally:
             if ready_pipe is not None:
@@ -625,6 +640,30 @@ class WorkerMultiprocProc:
             # Clean up once worker exits busy loop
             if worker is not None:
                 worker.shutdown()
+
+    @staticmethod
+    def report_worker_failure(
+        exc: Exception,
+        ready_pipe: Connection | None,
+        rank: int | None,
+        parent_process: psutil.Process | None,
+    ) -> None:
+        if ready_pipe is not None:
+            logger.exception("WorkerMultiprocProc failed to start.")
+            # Initialization errors are recoverable by the executor. Report
+            # through the readiness pipe without killing the parent process.
+            with contextlib.suppress(Exception):
+                ready_pipe.send({
+                    "status": "ERROR",
+                    "error": str(exc),
+                    "traceback": get_exception_traceback(),
+                    "rank": rank,
+                })
+            return
+
+        logger.exception("WorkerMultiprocProc failed.")
+        if parent_process:
+            parent_process.send_signal(signal.SIGQUIT)
 
     @staticmethod
     def wait_for_ready(unready_proc_handles: list[UnreadyWorkerProcHandle]) -> list[WorkerProcHandle]:
@@ -635,7 +674,6 @@ class WorkerMultiprocProc:
 
         pipes = {handle.ready_pipe: handle for handle in unready_proc_handles}
         ready_proc_handles: list[WorkerProcHandle | None] = [None] * len(unready_proc_handles)
-        worker_errors: list[str] = []
         while pipes:
             ready = mp.connection.wait(pipes.keys())
             for pipe in ready:
@@ -652,12 +690,13 @@ class WorkerMultiprocProc:
                         error_info = f"Worker {rank} error: {error_msg}"
                         if traceback_str:
                             error_info += f"\n{traceback_str}"
-                        worker_errors.append(error_info)
                         # Log a concise error message (full traceback will be in the exception)
                         logger.error("Worker %s initialization failed: %s", rank, error_msg)
-                        # Continue to check other workers, but we'll fail at the end
+                        raise RuntimeError("WorkerMultiprocProc initialization failed in a background process:\n"
+                                           f"  - {error_info}") from None
                     elif response["status"] != "READY":
-                        worker_errors.append(f"Worker returned unexpected status: {response.get('status', 'unknown')}")
+                        raise RuntimeError("WorkerMultiprocProc returned unexpected initialization status: "
+                                           f"{response.get('status', 'unknown')}")
 
                     if response["status"] == "READY":
                         ready_proc_handles[unready_proc_handle.rank] = (
@@ -665,19 +704,12 @@ class WorkerMultiprocProc:
 
                 except EOFError:
                     # Pipe closed without sending status - worker crashed
-                    worker_errors.append("Worker process crashed (pipe closed unexpectedly)")
                     e.__suppress_context__ = True
                     raise e from None
 
                 finally:
                     # Close connection.
                     pipe.close()
-
-        # If any workers failed, raise exception with details
-        if worker_errors:
-            error_msg = "WorkerMultiprocProc initialization failed due to exceptions in background processes:\n"
-            error_msg += "\n".join(f"  - {err}" for err in worker_errors)
-            raise Exception(error_msg) from None
 
         logger.info("%d workers ready", len(ready_proc_handles))
         return cast(list[WorkerProcHandle], ready_proc_handles)
@@ -734,6 +766,7 @@ class WorkerMultiprocProc:
                             if isinstance(x, (list, tuple)):
                                 return [t.detach().cpu() if torch.is_tensor(t) else t for t in x]
                             return x.detach().cpu() if torch.is_tensor(x) else x
+
                         _pe = _cpu_list(output_batch.prompt_embeds)
                         _npe = _cpu_list(output_batch.negative_prompt_embeds)
                         _pam = _cpu_list(output_batch.prompt_attention_mask)
